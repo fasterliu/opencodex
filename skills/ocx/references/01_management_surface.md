@@ -26,12 +26,12 @@ These answer in the CLI head and never reach the proxy, so they work with nothin
 | Chapter | Declared capabilities |
 |---|---|
 | [lifecycle](01_surface_lifecycle.md) | 14 |
-| [providers-models](01_surface_providers-models.md) | 53 |
-| [accounts](01_surface_accounts.md) | 43 |
-| [agents-routing](01_surface_agents-routing.md) | 68 |
+| [providers-models](01_surface_providers-models.md) | 54 |
+| [accounts](01_surface_accounts.md) | 45 |
+| [agents-routing](01_surface_agents-routing.md) | 72 |
 | [integrations](01_surface_integrations.md) | 41 |
 | [observe-system](01_surface_observe-system.md) | 105 |
-| [access-remote](01_surface_access-remote.md) | 41 |
+| [access-remote](01_surface_access-remote.md) | 55 |
 | [lab](01_surface_lab.md) | 21 |
 
 ## Read-only capabilities
@@ -75,9 +75,17 @@ Original invocation order. These headings preserve links to the previous single-
 
 [Read-oriented task](01_surface_access-remote.md#ocx-link-status)
 
+### `ocx link diagnostics`
+
+[Read-oriented task](01_surface_access-remote.md#ocx-link-diagnostics)
+
 ### `ocx link revoke`
 
 [State-changing task](01_surface_access-remote.md#ocx-link-revoke)
+
+### `ocx link recover`
+
+[State-changing task](01_surface_access-remote.md#ocx-link-recover)
 
 ### `ocx link reconnect`
 
@@ -166,6 +174,10 @@ Original invocation order. These headings preserve links to the previous single-
 ### `ocx account list`
 
 [Read-oriented task](01_surface_accounts.md#ocx-account-list)
+
+### `ocx account agy`
+
+[State-changing task](01_surface_accounts.md#ocx-account-agy)
 
 ### `ocx account import-orca`
 
@@ -479,6 +491,10 @@ Original invocation order. These headings preserve links to the previous single-
 
 [Read-oriented task](01_surface_providers-models.md#ocx-models-new-arrivals)
 
+### `ocx models discover`
+
+[State-changing task](01_surface_providers-models.md#ocx-models-discover)
+
 ### `ocx models context status`
 
 [Read-oriented task](01_surface_providers-models.md#ocx-models-context-status)
@@ -611,6 +627,10 @@ Original invocation order. These headings preserve links to the previous single-
 
 [State-changing task](01_surface_accounts.md#ocx-account-add-key)
 
+### `ocx account probe`
+
+[Read-oriented task](01_surface_accounts.md#ocx-account-probe)
+
 ### `ocx account import`
 
 [State-changing task](01_surface_accounts.md#ocx-account-import)
@@ -694,6 +714,10 @@ Original invocation order. These headings preserve links to the previous single-
 ### `ocx message mcp`
 
 [State-changing task](01_surface_agents-routing.md#ocx-message-mcp)
+
+### `ocx message claude-sessions`
+
+[Read-oriented task](01_surface_agents-routing.md#ocx-message-claude-sessions)
 
 ### `ocx advisor`
 
@@ -1034,6 +1058,22 @@ Original invocation order. These headings preserve links to the previous single-
 ### `ocx integration native cursor local-installer`
 
 [Read-oriented task](01_surface_integrations.md#ocx-integration-native-cursor-local-installer)
+
+### `ocx connect antigravity`
+
+[State-changing task](01_surface_access-remote.md#ocx-connect-antigravity)
+
+### `ocx connect agy`
+
+[State-changing task](01_surface_access-remote.md#ocx-connect-agy)
+
+### `ocx connect antigravity status`
+
+[Read-oriented task](01_surface_access-remote.md#ocx-connect-antigravity-status)
+
+### `ocx disconnect antigravity`
+
+[State-changing task](01_surface_access-remote.md#ocx-disconnect-antigravity)
 
 ### `ocx stop`
 
@@ -1507,6 +1547,38 @@ Original invocation order. These headings preserve links to the previous single-
 
 [State-changing task](01_surface_access-remote.md#ocx-link-capture-status)
 
+### `ocx link policy`
+
+[State-changing task](01_surface_access-remote.md#ocx-link-policy)
+
+### `ocx link routes`
+
+[Read-oriented task](01_surface_access-remote.md#ocx-link-routes)
+
+### `ocx link routes add`
+
+[State-changing task](01_surface_access-remote.md#ocx-link-routes-add)
+
+### `ocx link routes remove`
+
+[State-changing task](01_surface_access-remote.md#ocx-link-routes-remove)
+
+### `ocx link routes order`
+
+[State-changing task](01_surface_access-remote.md#ocx-link-routes-order)
+
+### `ocx link operations`
+
+[Read-oriented task](01_surface_access-remote.md#ocx-link-operations)
+
+### `ocx link operations resolve`
+
+[State-changing task](01_surface_access-remote.md#ocx-link-operations-resolve)
+
+### `ocx link activity clear`
+
+[State-changing task](01_surface_access-remote.md#ocx-link-activity-clear)
+
 ### `ocx lab status`
 
 [Read-oriented task](01_surface_lab.md#ocx-lab-status)
@@ -1591,8 +1663,20 @@ Original invocation order. These headings preserve links to the previous single-
 
 [State-changing task](01_surface_lab.md#ocx-lab-run)
 
+### `ocx route to`
+
+[State-changing task](01_surface_agents-routing.md#ocx-route-to)
+
+### `ocx route to status`
+
+[Read-oriented task](01_surface_agents-routing.md#ocx-route-to-status)
+
+### `ocx route to sync`
+
+[State-changing task](01_surface_agents-routing.md#ocx-route-to-sync)
+
 ## Counts
 
-- declared capabilities: 386
-- of those, state-changing: 241
+- declared capabilities: 407
+- of those, state-changing: 255
 - head-resolved invocations: 2

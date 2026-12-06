@@ -264,9 +264,49 @@ describe("runResolve", () => {
         stderr: { error: value => errors.push(value) },
       });
       expect(code).toBe(1);
-      expect(lines).toEqual([]);
+      // --json still owes the caller one document on stdout (#8318): a structured refusal.
+      expect(lines.map(line => JSON.parse(line))).toEqual([{
+        schema: "ocx-resolve/1",
+        ok: false,
+        reason: "liveness_unknown",
+        error: errors[0],
+      }]);
       expect(errors.join("\n")).toContain("unknown");
     }
+  });
+
+  test("resolve answers unknown wherever start refuses, even with every endpoint dead (#9230)", async () => {
+    // A stale record naming a PID this user cannot inspect: both endpoints refuse, yet start
+    // refuses on the PID. resolve used to prove only the endpoints and answer absent-proven.
+    const lines: string[] = [];
+    const errors: string[] = [];
+    const code = await runResolve({ json: true }, {
+      configDir: () => "/h",
+      readDiagnostics: () => ({ config: {}, source: "default", error: null } as ConfigDiagnostics),
+      observeLiveness: async onUnknown => { onUnknown("pid-probe-failed"); return { kind: "unknown", live: null }; },
+      readRuntime: () => ({ port: 10100, hostname: "127.0.0.1" }),
+      probeEndpoint: () => "dead",
+      cliVersion: () => "1.2.3",
+      ...ioOwnership(),
+      stdout: { log: value => lines.push(value) },
+      stderr: { error: value => errors.push(value) },
+    });
+    expect(code).toBe(1);
+    expect(JSON.parse(lines[0]!)).toMatchObject({ ok: false, reason: "liveness_unknown" });
+    expect(errors.join("\n")).toContain("pid-probe-failed");
+    // A proven absence still resolves through the same observation.
+    const absent: string[] = [];
+    expect(await runResolve({ json: true }, {
+      configDir: () => "/h",
+      readDiagnostics: () => ({ config: {}, source: "default", error: null } as ConfigDiagnostics),
+      observeLiveness: async () => ({ kind: "absent", live: null }),
+      readRuntime: () => null,
+      probeEndpoint: () => "dead",
+      cliVersion: () => "1.2.3",
+      ...ioOwnership(),
+      stdout: { log: value => absent.push(value) },
+    })).toBe(0);
+    expect((JSON.parse(absent[0]!) as { liveness: { status: string } }).liveness.status).toBe("absent-proven");
   });
 
   test("absence requires every endpoint dead, not just the configured one", async () => {
@@ -308,7 +348,7 @@ describe("runResolve", () => {
     expect((JSON.parse(lines[0]!) as { liveness: { status: string } }).liveness.status).toBe("absent-proven");
   });
 
-  test("a config read failure exits 1 with nothing on stdout", async () => {
+  test("a config read failure exits 1 with a structured failure on stdout", async () => {
     const lines: string[] = [];
     const errors: string[] = [];
     const code = await runResolve({ json: true }, {
@@ -321,9 +361,31 @@ describe("runResolve", () => {
       stderr: { error: value => errors.push(value) },
     });
     expect(code).toBe(1);
-    expect(lines).toEqual([]);
+    expect(lines.map(line => JSON.parse(line))).toEqual([{ schema: "ocx-resolve/1", ok: false, reason: "config_unreadable", error: errors[0] }]);
     expect(errors.join("\n")).toContain("config.json is not readable");
   });
+
+  test("a discovery failure is a structured refusal under --json and silent on stdout otherwise (#8318)", async () => {
+    for (const json of [true, false]) {
+      const lines: string[] = [];
+      const errors: string[] = [];
+      const code = await runResolve({ json }, {
+        configDir: () => "/h",
+        readDiagnostics: () => ({ config: {}, source: "default", error: null } as ConfigDiagnostics),
+        findLive: async () => { throw new Error("pid file unreadable"); },
+        cliVersion: () => "1.2.3",
+        ...ioOwnership(),
+        stdout: { log: value => lines.push(value) },
+        stderr: { error: value => errors.push(value) },
+      });
+      expect(code).toBe(1);
+      expect(errors).toEqual(["resolve failed: pid file unreadable"]);
+      expect(lines.map(line => JSON.parse(line))).toEqual(json
+        ? [{ schema: "ocx-resolve/1", ok: false, reason: "discovery_failed", error: errors[0] }]
+        : []);
+    }
+  });
+
 
   test("an invalid config is refused, not repaired to defaults", async () => {
     // loadConfig repairs a broken config to factory defaults; a shell contract must not
@@ -342,7 +404,7 @@ describe("runResolve", () => {
       stderr: { error: value => errors.push(value) },
     });
     expect(code).toBe(1);
-    expect(lines).toEqual([]);
+    expect(lines.map(line => JSON.parse(line))).toEqual([{ schema: "ocx-resolve/1", ok: false, reason: "config_invalid", error: errors[0] }]);
     expect(errors.join("\n")).toContain("refusing to guess");
     // No liveness probe may run against a guessed port.
     expect(probed).toBe(false);
@@ -350,9 +412,10 @@ describe("runResolve", () => {
 
   test("the production default probes with the ownership-safe budget", () => {
     // Source oracle: the verdict feeds the shell's launch decision, so it borrows the
-    // start path's START_OWNERSHIP_LIVENESS budget instead of the 750ms single probe.
+    // start path's START_OWNERSHIP_LIVENESS budget instead of the 750ms single probe, and
+    // the start path's own tri-state observation (#9230).
     const src = readFileSync(repoPath("src", "cli", "resolve.ts"), "utf8");
-    expect(src).toContain("findLiveProxy(START_OWNERSHIP_LIVENESS)");
+    expect(src).toContain("observeProxyLiveness(START_OWNERSHIP_LIVENESS, onUnknown)");
   });
 
   test("the default output is two human lines, never JSON", async () => {

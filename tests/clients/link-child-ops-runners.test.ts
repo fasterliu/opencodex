@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { APPLY_GRACE_MS, APPLY_MUTATION_BOUND_MAX_MS, CLOCK_SKEW_HINT, LAUNCHER_HINT, POST_UPDATE_SYNC_RETRY_MS, postUpdateSyncHint, runObserveItem, syncSkipHint, runRestartCodexItem, runSyncItem, runUpdateItem,
   UNCERTAIN_RECOVERY_WINDOW_MS } from "../../src/link/child-ops-runners";
+import { debChildUpdateHint } from "../../src/update/deb-ownership";
 import type { ChildOpsEnv, ChildRestart, ChildTrigger, ItemRunner } from "../../src/link/child-ops-types";
 import type { ChildObservation } from "../../src/link/child-observations";
 import type { ObserveOutcome } from "../../src/link/child-observe";
@@ -340,6 +341,8 @@ describe("update runner", () => {
     ["GOAT", plan({ installKind: "goat", updateRoute: "owner-action", updateReason: "goat" }), { state: "owner-action", reason: "goat" }],
     ["launcher-node-missing", plan({ installKind: "npm", updateRoute: "owner-action", updateReason: "launcher-node-missing" }),
       { state: "owner-action", reason: "launcher-node-missing", hint: LAUNCHER_HINT }],
+    ["deb-managed", plan({ installKind: "standalone", updateRoute: "owner-action", updateReason: "deb-managed" }),
+      { state: "owner-action", reason: "deb-managed", hint: debChildUpdateHint("2.100.0") }],
     ["desktop request", plan({ installKind: "desktop-app", updateRoute: "desktop-request", updateReason: "desktop-app-owned" }), { state: "owner-action", reason: "desktop-app" }],
     ["update in flight", plan({ updateInFlight: true }), { state: "busy", reason: "update-in-flight" }],
   ] as const)("%s sends no apply", async (_name, classification, expected) => {
@@ -554,3 +557,32 @@ describe("hints (final L4)", () => {
   });
 });
 
+
+describe("automatic restart needs the idle window (050 Revision 6)", () => {
+  test("idle when queued, active when its item starts: the sync runs, the restart is withheld", async () => {
+    const ssh = fakeSsh({ sync: [SYNCED], restart: [SYNCED] });
+    let reads = 0;
+    // Nothing in flight, last data end inside the idle window at item start; idle again by the time the restart would go.
+    const activity = () => (reads++ === 0 ? { idle: false, inFlight: 0 } : { idle: true, inFlight: 0 });
+    expect(await run(runSyncItem, record(), job("sync", "app-server", "auto"), makeEnv(ssh, { activity }).env))
+      .toEqual({ state: "succeeded", reason: "restart-skipped:link-active", sync: { state: "synced", reason: null }, restart: { requested: "app-server", outcome: "skipped" } });
+    expect(ssh.kinds()).toEqual(["sync"]);
+  });
+
+  test("an automatic restart is withheld when the link stops being idle during the sync; a manual one only needs nothing in flight", async () => {
+    let idle = true;
+    const auto = fakeSsh({ sync: [SYNCED], restart: [SYNCED] });
+    const original = auto.runner.run;
+    auto.runner.run = async (argv, options) => { const result = await original(argv, options); idle = false; return result; };
+    expect(await run(runSyncItem, record(), job("sync", "app-server", "auto"), makeEnv(auto, { activity: () => ({ idle, inFlight: 0 }) }).env))
+      .toMatchObject({ state: "succeeded", reason: "restart-skipped:link-active", restart: { outcome: "skipped" } });
+    expect(auto.kinds()).toEqual(["sync"]);
+    const manual = fakeSsh({ sync: [SYNCED], restart: [SYNCED] });
+    expect(await run(runSyncItem, record(), job("sync", "app-server"), makeEnv(manual, { activity: () => ({ idle: false, inFlight: 0 }) }).env))
+      .toMatchObject({ state: "succeeded", reason: null, restart: { outcome: "requested" } });
+    expect(manual.kinds()).toEqual(["sync", "restart"]);
+    const autoIdle = fakeSsh({ sync: [SYNCED], restart: [SYNCED] });
+    expect(await run(runSyncItem, record(), job("sync", "app-server", "auto"), makeEnv(autoIdle).env)).toMatchObject({ restart: { outcome: "requested" } });
+    expect(autoIdle.kinds()).toEqual(["sync", "restart"]);
+  });
+});

@@ -22,7 +22,7 @@ import {
   type HealthzIdentity,
 } from "../server/proxy-liveness";
 import { isServiceInstalled, isServiceViable } from "../service";
-import { stopWindowsServiceWrappersBestEffort } from "./job-windows-restart";
+import { stopWindowsServiceForRestart, WINDOWS_SERVICE_STOP_ABORT } from "./job-windows-restart";
 import { createUpdateServiceHomePolicy, inspectUpdateServiceHome, type UpdateServiceHomeInspector } from "./service-home-authority";
 import { runUpdateRestartWithOwnershipLease, type ServiceOwnershipResolution } from "./restart-ownership";
 import { restartServiceManagerAfterUpdate, unsettledManagerRestartFailure, unsupervisedRestartFailure, type ManagerRestartFn } from "./job-supervised-restart";
@@ -41,13 +41,15 @@ import {
   resolveCurrentPnpmGlobalOwner,
   resolvePnpmActiveLauncher,
 } from "./index";
-import type { UpdateCheckDeps } from "./check-types";
-export type { UpdateCheckDeps } from "./check-types";
+import type { UpdateCheckDeps, UpdateCheckResult } from "./check-types";
+import { managedReleaseDirectory } from "./managed-release";
+export type { UpdateCheckDeps, UpdateCheckResult } from "./check-types";
 import type { PnpmGlobalOwner } from "./pnpm-global-install.mjs";
 import { isNewer } from "./notify";
 import { isRealBunBinary } from "../lib/bun-binary-validator.mjs";
 import { planWindowsTrayUpdate } from "./tray-update-plan.mjs";
-import { GUI_UPDATE_FAILURE_NEXT_STEP } from "./update-failure-guidance.mjs";
+import { DASHBOARD_STOP_ARG, dashboardStopFailureMessage, GUI_UPDATE_FAILURE_NEXT_STEP, readDashboardStopReason } from "./update-failure-guidance.mjs";
+import type { StopServiceReason } from "../cli/stop-report";
 import {
   npmCachePreflightFailureMessage,
   runNpmCachePreflight,
@@ -61,6 +63,7 @@ import type { UpdateMutationAuthorizer } from "./mutation-guard.mjs";
 import { spawnBindProbe, strictBindProbeScript } from "./bind-probe";
 import { withoutUpdateTeardownHandover, withUpdateTeardownHandover } from "./teardown-handover";
 import type { WorkerLaunchContext } from "./worker-launch";
+import { debPackageOwning, debUpdateHint } from "./deb-ownership";
 
 const RELEASE_NOTES_URL = "https://github.com/lidge-jun/opencodex/releases/latest";
 const UPDATE_JOB_FILENAME = "update-job.json";
@@ -79,18 +82,6 @@ export const UPDATE_JOB_LEGACY_STALE_MS = 10 * 60_000;
 export const RESTART_PORT_RECLAIM_MS = 30_000;
 
 export type UpdateJobStatus = "running" | "restarting" | "succeeded" | "failed";
-
-export interface UpdateCheckResult {
-  currentVersion: string;
-  latestVersion: string | null;
-  channel: Channel;
-  installer: Installer;
-  updateAvailable: boolean;
-  canUpdate: boolean;
-  command: string;
-  releaseNotesUrl: string;
-  reason?: string;
-}
 
 export interface UpdateJobState {
   id: string;
@@ -136,7 +127,9 @@ const defaultCheckDeps: UpdateCheckDeps = {
   detectInstall,
   detectInstallOwnership,
   latestVersion,
+  managedReleaseDirectory,
   miseUpdateCommand,
+  debPackage: () => debPackageOwning(process.execPath),
 };
 
 function nodeBin(): string {
@@ -396,6 +389,10 @@ export function readUpdateJob(jobId?: string | null): UpdateJobState | null {
 function updateJob(job: UpdateJobState, patch: Partial<UpdateJobState>, logLine?: string): UpdateJobState {
   const next = prepareUpdateJob(job, patch, logLine); writeJob(next); return next;
 }
+/** A Windows service that could not be proven stopped aborts the restart (#7771). */
+function windowsServiceStopAborted(job: UpdateJobState): false {
+  updateJob(job, { status: "failed", restarted: false, error: WINDOWS_SERVICE_STOP_ABORT }, WINDOWS_SERVICE_STOP_ABORT); return false;
+}
 function prepareUpdateJob(job: UpdateJobState, patch: Partial<UpdateJobState>, logLine?: string): UpdateJobState {
   const current = readUpdateJob(job.id) ?? job;
   const next = {
@@ -466,16 +463,20 @@ export function checkForUpdate(
   const ownership = deps.detectInstallOwnership?.();
   const installer = ownership?.installer ?? deps.detectInstall();
   const channel = requestedChannel ?? normalizeUpdateChannel(null, current);
-  const latest = installer === "source" || installer === "standalone" ? null : deps.latestVersion(channel);
+  const managedRelease = installer === "source" && deps.managedReleaseDirectory?.() === true;
+  const latest = (installer === "source" && !managedRelease) || installer === "standalone" ? null : deps.latestVersion(channel);
   const updateAvailable = !!latest && isNewer(latest, current, channel);
   let reason: string | undefined;
-  let command = installer === "standalone" ? STANDALONE_UPDATE_HINT : installer === "source"
+  const debPackage = installer === "standalone" ? deps.debPackage?.() ?? null : null;
+  let command = installer === "standalone" ? (debPackage ? debUpdateHint(debPackage) : STANDALONE_UPDATE_HINT) : managedRelease ? "" : installer === "source"
     ? manualSourceCommand()
     : installer === "mise"
       ? (ownership && deps.miseUpdateCommand?.(ownership)) ?? ""
       : updateExecutionCommand(installer, channel).display;
 
-  if (installer === "source" || installer === "standalone") {
+  if (managedRelease) {
+    reason = latest ? "managed_release" : "latest_unavailable";
+  } else if (installer === "source" || installer === "standalone") {
     reason = installer === "source" ? "source_checkout" : "standalone_install";
   } else if (installer === "mise") {
     reason = command ? "externally_managed" : "external_ownership_invalid";
@@ -706,15 +707,20 @@ function runLoggedCommand(
   env?: NodeJS.ProcessEnv,
   authorizeMutation: UpdateMutationAuthorizer = () => false,
   kind: Parameters<UpdateMutationAuthorizer>[0] = "runtime",
-): { status: number | null; signal: NodeJS.Signals | null; timedOut: boolean } {
+  io?: Pick<GuiUpdateWorkerIo, "platform" | "spawnUpdateFn">,
+): { status: number | null; signal: NodeJS.Signals | null; timedOut: boolean; stopReason?: StopServiceReason | null } {
   job = updateJob(job, {}, `$ ${formatCommand(bin, args)}`);
   if (!authorizeMutation(kind)) return { status: 1, signal: null, timedOut: false };
-  const result = guardedSpawnSync(authorizeMutation, kind, bin, args, {
+  const captureStop = kind === "package" && (io?.platform ?? process.platform) === "win32"
+    && usesNodeLauncher(job.installer) && args.at(-1) === "--update-worker-result" && !args.includes("--update-package-only");
+  const token = captureStop ? crypto.randomUUID().replaceAll("-", "") : null;
+  const spawnArgs = token ? [...args, DASHBOARD_STOP_ARG + token] : args;
+  const result = guardedSpawnSync(authorizeMutation, kind, bin, spawnArgs, {
     encoding: "utf8",
     timeout,
     windowsHide: true,
     ...(env ? { env } : {}),
-  });
+  }, io?.spawnUpdateFn);
   const stdout = typeof result.stdout === "string" ? result.stdout.trim() : "";
   const stderr = typeof result.stderr === "string" ? result.stderr.trim() : "";
   const summary = summarizeCommandOutput(stdout, stderr, result.status, result.signal);
@@ -723,6 +729,7 @@ function runLoggedCommand(
     status: result.status,
     signal: result.signal,
     timedOut: (result.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT",
+    stopReason: readDashboardStopReason(token, result),
   };
 }
 
@@ -954,7 +961,8 @@ export interface RestartIo {
   serviceInstalledFn?: () => boolean;
   serviceHomeAuthorityFn?: UpdateServiceHomeInspector;
   serviceHomeBaseline?: ReturnType<UpdateServiceHomeInspector>; // Worker delegation pins its original authority.
-  stopServiceWrappersFn?: (authorizeMutation: UpdateMutationAuthorizer) => void;
+  /** Windows service stop before a restart; an explicit false aborts the restart (#7771). */
+  stopServiceWrappersFn?: (authorizeMutation: UpdateMutationAuthorizer) => boolean | void | Promise<boolean | void>;
   readPidFn?: typeof readPid;
   /**
    * After a service reinstall exits 0, only trust the service path when this is true.
@@ -1121,7 +1129,7 @@ async function restartAfterUpdate(
     if (!homePolicy.authorizeMutation("runtime")) return false; // a home change during the service-args import refuses before stop/reclaim
     // schtasks /end often leaves the hidden wrapper alive; its :loop respawns
     // `ocx start` and races reclaim, so end wrappers before the socket.
-    if (homePolicy.authorizeMutation("service")) (io.stopServiceWrappersFn ?? stopWindowsServiceWrappersBestEffort)(homePolicy.authorizeMutation);
+    if (homePolicy.authorizeMutation("service") && await (io.stopServiceWrappersFn ?? stopWindowsServiceForRestart)(homePolicy.authorizeMutation) === false) return windowsServiceStopAborted(job);
     const preServiceAllow = reclaimKillAllowlist();
     const freed = await waitFn(port, hostname, reclaimOptsFor(preServiceAllow));
     if (!freed && !reclaimGate()) return false; // a latched denial already refused the job
@@ -1249,7 +1257,7 @@ async function restartAfterUpdate(
       // below are the path that repairs stuck Windows listeners.
     }
   }
-  if (serviceInstalled && homePolicy.authorizeMutation("service")) (io.stopServiceWrappersFn ?? stopWindowsServiceWrappersBestEffort)(homePolicy.authorizeMutation);
+  if (serviceInstalled && homePolicy.authorizeMutation("service") && await (io.stopServiceWrappersFn ?? stopWindowsServiceForRestart)(homePolicy.authorizeMutation) === false) return windowsServiceStopAborted(job);
   // Reclaim before the pinned start: a busy old socket used to hop ports or fail health.
   const directAllow = reclaimKillAllowlist();
   const freed = await waitFn(port, hostname, reclaimOptsFor(directAllow));
@@ -1348,7 +1356,9 @@ async function restartAfterUpdate(
       lastChild = null;
     }
     if (!homePolicy.authorizeMutation("runtime")) return false;
-    if (preparePort(job, port, listPids, aliveFn, verifyOcx, () => { if (serviceInstalled && homePolicy.authorizeMutation("service")) (io.stopServiceWrappersFn ?? stopWindowsServiceWrappersBestEffort)(homePolicy.authorizeMutation); }, reclaimGate) === false) return false;
+    // #7771: the service stop runs before the synchronous preparation so its outcome can abort.
+    if (serviceInstalled && homePolicy.authorizeMutation("service") && await (io.stopServiceWrappersFn ?? stopWindowsServiceForRestart)(homePolicy.authorizeMutation) === false) return windowsServiceStopAborted(job);
+    if (preparePort(job, port, listPids, aliveFn, verifyOcx, undefined, reclaimGate) === false) return false;
     const ready = await waitForGhost(
       port,
       hostname,
@@ -1754,6 +1764,7 @@ async function confirmPackageManagerExplicitRestart(
  * observable: a failed pre-flight must leave `runCommand` untouched.
  */
 export interface GuiUpdateWorkerIo {
+  spawnUpdateFn?: typeof import("node:child_process").spawnSync;
   cachePreflightFn?: () => { ok: boolean; reason: string };
   /** Force the resolved update target. A source checkout otherwise aborts before the update branch. */
   checkForUpdateFn?: (channel: Channel) => ReturnType<typeof checkForUpdate>;
@@ -1779,7 +1790,7 @@ export interface GuiUpdateWorkerIo {
     args: string[],
     timeout: number,
     env?: NodeJS.ProcessEnv,
-  ) => { status: number | null; signal: NodeJS.Signals | null };
+  ) => { status: number | null; signal: NodeJS.Signals | null; stopReason?: StopServiceReason | null };
 }
 export async function runGuiUpdateWorker(
   jobId: string,
@@ -1913,7 +1924,7 @@ export async function runGuiUpdateWorker(
     const updateEnv = restart ? withUpdateTeardownHandover(process.env) : withoutUpdateTeardownHandover(process.env);
     // Raw package-manager lanes cannot carry the baseline argv; the parent rechecks it at the boundary.
     if (!homePolicy.authorizeMutation("package")) { refuseWorkerHome(); return; }
-    const result = (io.runCommandFn ?? runLoggedCommand)(job, cmd.bin, cmd.args, UPDATE_TIMEOUT_MS, updateEnv, homePolicy.authorizeMutation, "package");
+    const result = (io.runCommandFn ?? runLoggedCommand)(job, cmd.bin, cmd.args, UPDATE_TIMEOUT_MS, updateEnv, homePolicy.authorizeMutation, "package", io);
     if (packageOnlyUpdateSucceeded(cmd, result.status, homePolicy.packageOnly)) {
       homePolicy.check({ kind: "unknown" });
       if (!homePolicy.authorizeMutation("package-publish")) { refuseWorkerHome(); return; }
@@ -1933,7 +1944,8 @@ export async function runGuiUpdateWorker(
         status: "failed",
         exitCode: result.status,
         signal: result.signal,
-        error: `update command failed (${result.status ?? "?"}). ${GUI_UPDATE_FAILURE_NEXT_STEP}`,
+        error: (result.stopReason && dashboardStopFailureMessage(result.stopReason))
+          || `update command failed (${result.status ?? "?"}). ${GUI_UPDATE_FAILURE_NEXT_STEP}`,
       });
       return;
     }

@@ -45,14 +45,17 @@ import { isRealBunBinary } from "../src/lib/bun-binary-validator.mjs";
 import { scopeTranspilerCacheToRuntime } from "../src/lib/bun-transpiler-cache-scope.mjs";
 import { findDesktopCli, findPathBun } from "../src/lib/bun-path-runtime.mjs";
 import { npmInvocation } from "../src/update/npm-invocation.mjs";
+import { appendOwnPackageManagerPath, ownPackageManagerDirs } from "../src/update/own-tool-path.mjs";
 import { runNpmInstall, runWindowsInstallerSync } from "../src/update/npm-install.mjs";
 import { runPosixInstallerSync } from "../src/update/posix-install-supervisor.mjs";
 import { pnpmInvocationForPath, resolvePnpmCommands } from "../src/update/pnpm-invocation.mjs";
 import { detectInstallOwnershipFromPath } from "../src/update/install-detection.mjs";
 import { isOrchestratedUpdateArgv, parseOrchestratedUpdateArgs, parseOrchestratedChildArgs } from "../src/update/orchestrated-arguments.mjs";
 import { createLegacyUpdateSession, createOrchestratedChildSession, decodeOrchestratedExpect } from "../src/update/orchestrated-session.mjs";
+import { matchesOrchestratedPnpmOwner } from "../src/update/orchestrated-pnpm.mjs";
 import { createUpdatePlanToken } from "../src/update/orchestrated-token.mjs";
 import { applyNodeOrchestratedUpdate } from "../src/update/orchestrated-node-driver.mjs";
+import { orchestratedUpdateStderrLine } from "../src/update/orchestrated-stderr.mjs";
 import {
   pnpmOwnerInvocation,
   resolvePnpmGlobalOwner,
@@ -68,7 +71,7 @@ import {
 } from "../src/update/npm-cache-preflight.mjs";
 import { handoffWindowsTrayForUpdate, planWindowsTrayUpdate } from "../src/update/tray-update-plan.mjs";
 import { bootRestoreProbe, launcherUsableAfterNpmUpdate, transactionalNpmUpdate as transactionalNpmUpdateSync, transactionalNpmUpdateAsync } from "../src/update/transactional-install.mjs";
-import { manualUpdateFailureGuidance, npmUpdateFailureGuidance } from "../src/update/update-failure-guidance.mjs";
+import { dashboardStopMarker, manualUpdateFailureGuidance, npmUpdateFailureGuidance, takeDashboardStopToken } from "../src/update/update-failure-guidance.mjs";
 import {
   captureCodexCliTransportEnv,
   CODEX_CLI_TRANSPORT_ENV_KEYS,
@@ -83,6 +86,7 @@ import {
 } from "../src/update/supervised-recovery.mjs";
 
 const PKG = "@bitkyc08/opencodex";
+const dashboardStopToken = takeDashboardStopToken(process.argv, process.platform);
 const UPDATE_RECOVERY_READY_MS = 30_000;
 const UPDATE_RECOVERY_POLL_MS = 100;
 const UPDATE_RECOVERY_SLEEP = new Int32Array(new SharedArrayBuffer(4));
@@ -240,13 +244,18 @@ function runningPnpmShimPath() {
 }
 
 async function runPackageManagerSelfUpdate(manager, child) {
-  let session, enteredMutation = false;
+  let session, enteredMutation = false, owner, resolveOwner;
   let childOutcome = { phase: "failed", rollbackPerformed: false };
   if (child) {
     try {
       const expected = decodeOrchestratedExpect(child.expect);
       session = createOrchestratedChildSession({ home: configDir(), resultPath: child.resultPath, resultCapability: child.resultCapability, expect: expected,
         notAfter: child.notAfter, verifyIdentity: () => {
+          if (manager === "pnpm") {
+            if (!matchesOrchestratedPnpmOwner(expected.pnpmOwner, owner)) return false;
+            const currentOwner = resolveOwner([owner.commandPath]);
+            if (!currentOwner.ok || !matchesOrchestratedPnpmOwner(expected.pnpmOwner, currentOwner.owner)) return false;
+          } else if (expected.pnpmOwner !== undefined) return false;
           const bun = resolveBun({ allowInstall: false, allowMissing: true });
           if (!bun) return false;
           const probe = probeSpawnSync(bun.path, ["--no-env-file", join(here, "../src/update/orchestrated-identity-probe-entry.ts"), "__update-orchestrated-identity"], {
@@ -287,27 +296,27 @@ async function runPackageManagerSelfUpdate(manager, child) {
   }
   const current = currentPackageVersion();
   const tag = updateTag(current);
-  let owner;
   if (manager === "pnpm") {
-    const ownerResult = resolvePnpmGlobalOwner({
+    resolveOwner = commandPaths => resolvePnpmGlobalOwner({
       packageName: PKG,
       packagePath: resolve(here, ".."),
-      commandPaths: resolvePnpmCommands(),
+      commandPaths,
       runningShimPath: runningPnpmShimPath(),
-      runPnpm: (commandPath, args, capture = false) => {
-        const invocation = pnpmInvocationForPath(commandPath, args);
+      runPnpm: (commandPath, args, capture = false, owner) => {
+        const invocation = owner ? pnpmOwnerInvocation(owner, args) : pnpmInvocationForPath(commandPath, args);
         if (!invocation) return { status: 1 };
-        return probeSpawnSync(invocation.file, invocation.args, {
+        return withPnpmCommandCwd(args, cwd => probeSpawnSync(invocation.file, invocation.args, {
           stdio: capture ? "pipe" : "ignore",
           encoding: "utf8",
           timeout: 20_000,
           windowsHide: true,
-          cwd: PNPM_READ_CWD,
-          env: pnpmReadEnvironment(unprivilegedOwnershipMutationEnvironment(process.env)),
+          cwd,
+          env: pnpmReadEnvironment(unprivilegedOwnershipMutationEnvironment(invocation.env ?? process.env)),
           ...invocation.options,
-        });
+        }));
       },
     });
+    const ownerResult = resolveOwner(resolvePnpmCommands());
     if (!ownerResult.ok) {
       console.error(`opencodex: ${ownerResult.reason}; aborting before stopping the proxy.`);
       process.exit(1);
@@ -576,6 +585,8 @@ async function runPackageManagerSelfUpdate(manager, child) {
     }
     const env = mutationChildEnvironment();
     delete env.OCX_SERVICE;
+    // Not launched by a supervisor: none of its markers (src/lib/supervisor-markers.ts) may ride along.
+    for (const name of ["OCX_DESKTOP_SUPERVISED", "OCX_SERVICE_MANAGED", "OCX_WINDOWS_WRAPPER_PROTOCOL"]) delete env[name];
     // The restarted proxy is an ordinary owner; only a sibling's own replacement carries this.
     delete env.OCX_SIBLING_OF_PORT;
     delete env.OCX_SIBLING_HANDOFF_NONCE;
@@ -925,8 +936,10 @@ async function runPackageManagerSelfUpdate(manager, child) {
       stopAttempted = true;
       console.log("⏹  Stopping the running proxy before updating...");
       if (!homePolicy.authorizeMutation(serviceWasInstalled ? "service" : "runtime")) { releaseUpdateLease(); process.exit(1); }
-      const stopRes = guardedSpawnSync(homePolicy.authorizeMutation, serviceWasInstalled ? "service" : "runtime", process.execPath, [launcher, "stop"], {
-        stdio: "inherit", windowsHide: true, env: mutationChildEnvironment(),
+      const stopArgs = dashboardStopToken ? [launcher, "stop", "--json"] : [launcher, "stop"];
+      const stopRes = guardedSpawnSync(homePolicy.authorizeMutation, serviceWasInstalled ? "service" : "runtime", process.execPath, stopArgs, {
+        stdio: dashboardStopToken ? ["inherit", "pipe", "inherit"] : "inherit", encoding: "utf8",
+        windowsHide: true, env: mutationChildEnvironment(),
       });
       const stillHasRuntimeState =
         existsSync(join(configDir(), "ocx.pid")) || existsSync(join(configDir(), "runtime-port.json"));
@@ -957,6 +970,8 @@ async function runPackageManagerSelfUpdate(manager, child) {
           ? `opencodex: could not confirm the proxy on ${bakeHostname}:${bakePort} is stopped; aborting the update. Run 'ocx stop' and retry.`
           : "opencodex: could not stop the running proxy; aborting the update. Run 'ocx stop' and retry.");
         releaseUpdateLease();
+        const marker = decision.reason === "stop-failed" && dashboardStopMarker(dashboardStopToken, stopRes);
+        if (marker) console.log("\n" + marker); // Node writes synchronously to the Windows dashboard's pipe.
         process.exit(1);
       }
       if (historyOnlyStop || historyRestoreIncomplete()) {
@@ -1327,8 +1342,24 @@ function resolveBun({ allowInstall = true, launcherPath, allowMissing = false } 
 const updateHelpRequested = process.argv[2] === "update" && !isOrchestratedUpdateArgv(process.argv.slice(3)) &&
   process.argv.slice(3).some(a => a === "--help" || a === "-h" || a === "help");
 if (updateHelpRequested) {
-  console.log("Usage: ocx update [--tag latest|preview]\n       ocx update --plan --json [--tag latest|preview | --version <version>]\n       ocx update --yes --json [--tag latest|preview | --version <version>] [--expect-plan <token>] [--not-after <unix-ms>]\n\nPreview with --plan; apply with --yes. --expect-plan binds apply to the planToken; --not-after sets a Unix millisecond mutation deadline.\nOrchestrated exit codes: 0 verified or up-to-date; 10 refused; 11 failed with previous version verified; 12 unverified or still running; 64 invalid usage.\nPreview installs stay on the preview tag unless overridden.");
+  console.log("Usage: ocx update [--tag latest|preview]\n       ocx update --plan --json [--tag latest|preview | --version <version> [--allow-downgrade]]\n       ocx update --yes --json [--tag latest|preview | --version <version> [--allow-downgrade]] [--expect-plan <token>] [--not-after <unix-ms>]\n       ocx update --desktop [--check] [--json]   (Windows OpenCodex Desktop installation only)\n\nPreview with --plan; apply with --yes. --expect-plan binds apply to the planToken; --not-after sets a Unix millisecond mutation deadline. --allow-downgrade permits an exact --version older than the installed one, down to 2.97.0.\nOrchestrated exit codes: 0 verified or up-to-date; 10 refused; 11 failed with previous version verified; 12 unverified or still running; 64 invalid usage.\nPreview installs stay on the preview tag unless overridden.");
   process.exit(0);
+}
+
+// `ocx update --desktop` updates a Windows Desktop installation through its bundled ocx.exe (#8246).
+// This launcher only ever runs a package installation, so it refuses before any package update.
+if (process.argv[2] === "update" && process.argv.slice(3).includes("--desktop")) {
+  console.error("opencodex: 'ocx update --desktop' updates a Windows OpenCodex Desktop installation and must be run with that installation's ocx.exe. This ocx is a package installation; update it with 'ocx update'.");
+  process.exit(64);
+}
+
+// An orchestrator or SSH command often starts ocx by absolute path in a shell whose PATH has no
+// npm or bun. An update still uses the package manager that owns this install: its own trusted
+// prefix bin, then the running Node for npm's env-node shebang, follow the caller's PATH.
+if (process.argv[2] === "update" && isNodeModulesInstall()) {
+  const ownPath = appendOwnPackageManagerPath(process.env.PATH,
+    ownPackageManagerDirs({ packageRoot: resolve(here, ".."), execPath: process.execPath }));
+  if (ownPath !== undefined) process.env.PATH = ownPath;
 }
 
 // This intercept precedes Desktop handoff, boot restore and install-capable Bun resolution.
@@ -1359,7 +1390,7 @@ const childArgs = orchestratedUpdate && process.env.OCX_UPDATE_ORCHESTRATED_CHIL
 const orchestratedArgs = orchestratedUpdate && !childArgs?.ok ? parseOrchestratedUpdateArgs(process.argv.slice(3)) : null;
 if (orchestratedArgs && !orchestratedArgs.ok) {
   console.log(JSON.stringify({ error: "usage" }));
-  console.error("Usage: ocx update (--plan | --yes) --json [--tag latest|preview | --version <version>]");
+  console.error("Usage: ocx update (--plan | --yes) --json [--tag latest|preview | --version <version> [--allow-downgrade]]");
   process.exit(64);
 }
 if (childArgs?.ok && isNodeModulesInstall() && !isBunGlobalInstall() && (installMethod === "npm" || installMethod === "pnpm")) {
@@ -1370,8 +1401,8 @@ if (orchestratedArgs?.ok && orchestratedArgs.mode === "apply" && process.env.OCX
   const result = await applyNodeOrchestratedUpdate(orchestratedArgs, {
     installer: installMethod, currentVersion: String(currentPackageVersion()), cliRoot: resolve(here, ".."),
     home: configDir(), launcher: fileURLToPath(import.meta.url), resolveBun: () => resolveBun({ allowInstall: false, allowMissing: true }),
-    plan: (bun, version, tag) => probeSpawnSync(bun.path, ["--no-env-file", cliPath, "update", "--plan", "--json",
-      ...(version ? ["--version", version] : tag ? ["--tag", tag] : [])], { encoding: "utf8", maxBuffer: 65536, timeout: 60000, windowsHide: true,
+    plan: (bun, version, tag, allowDowngrade) => probeSpawnSync(bun.path, ["--no-env-file", cliPath, "update", "--plan", "--json",
+      ...(version ? ["--version", version] : tag ? ["--tag", tag] : []), ...(allowDowngrade ? ["--allow-downgrade"] : [])], { encoding: "utf8", maxBuffer: 65536, timeout: 60000, windowsHide: true,
       stdio: ["ignore", "pipe", 2], env: process.env }),
     identity: bun => {
       const probe = probeSpawnSync(bun.path, ["--no-env-file", join(here, "../src/update/orchestrated-identity-probe-entry.ts"), "__update-orchestrated-identity"], {
@@ -1383,16 +1414,18 @@ if (orchestratedArgs?.ok && orchestratedArgs.mode === "apply" && process.env.OCX
       return JSON.parse(probe.stdout);
     },
     pnpmCommands: resolvePnpmCommands(), runningShimPath: runningPnpmShimPath(),
-    runPnpm: (commandPath, args, capture = false) => {
-      const invocation = pnpmInvocationForPath(commandPath, args);
+    runPnpm: (commandPath, args, capture = false, owner) => {
+      const invocation = owner ? pnpmOwnerInvocation(owner, args) : pnpmInvocationForPath(commandPath, args);
       if (!invocation) return { status: 1 };
-      return probeSpawnSync(invocation.file, invocation.args, { stdio: capture ? "pipe" : "ignore", encoding: "utf8",
-        timeout: 20000, windowsHide: true, cwd: PNPM_READ_CWD,
-        env: pnpmReadEnvironment(unprivilegedOwnershipMutationEnvironment(process.env)), ...invocation.options });
+      return withPnpmCommandCwd(args, cwd => probeSpawnSync(invocation.file, invocation.args, { stdio: capture ? "pipe" : "ignore", encoding: "utf8",
+        timeout: 20000, windowsHide: true, cwd,
+        env: pnpmReadEnvironment(unprivilegedOwnershipMutationEnvironment(invocation.env ?? process.env)), ...invocation.options }));
     },
     spawn: probeSpawn,
   });
   await new Promise(resolveOutput => process.stdout.write(`${JSON.stringify(result.result)}\n`, resolveOutput));
+  const reasonLine = orchestratedUpdateStderrLine(result.exitCode, result.result);
+  if (reasonLine) await new Promise(resolveOutput => process.stderr.write(`${reasonLine}\n`, resolveOutput));
   process.exit(result.exitCode);
 }
 const passiveCapabilities = process.argv[2] === "capabilities";
@@ -1565,6 +1598,8 @@ function createNodeLaunchContext() {
     version: 1,
     proof: launchProof,
     anthropicEnvSlots: preBunAnthropicSlots,
+    // Running this shim under Bun can already have loaded project dotenv.
+    managedRelease: process.versions.bun === undefined && process.env.OCX_MANAGED_RELEASE === "1",
     codexCliInspectionEnv: codexCliUpdateInspectionContext ? {
       codexCliPath: preBunCodexCliPath,
       path: preBunPath,
